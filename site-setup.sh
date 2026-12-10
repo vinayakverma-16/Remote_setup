@@ -21,7 +21,11 @@ CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 
 # State tracking for cleanup
 TEMP_USER=""
-TEMP_PASS=""
+TARGET_USER=""
+KEY_TAG=""
+KEY_FILE=""
+AUTH_KEYS_FILE=""
+SSHD_DROPIN=""
 TUNNEL_PID=""
 SSHD_WAS_RUNNING=""
 BORE_BIN=""
@@ -98,7 +102,24 @@ cleanup() {
         kill "$TUNNEL_PID" 2>/dev/null && log "Tunnel stopped."
     fi
 
-    # Cancel failsafe timer and remove temp user
+    # Cancel failsafe timer and remove temporary SSH key
+    if [[ -n "$KEY_TAG" ]]; then
+        systemctl stop "cleanup-${KEY_TAG}.timer" 2>/dev/null || true
+        systemctl reset-failed "cleanup-${KEY_TAG}.service" 2>/dev/null || true
+        if [[ -n "$AUTH_KEYS_FILE" ]] && [[ -f "$AUTH_KEYS_FILE" ]]; then
+            sed -i "/${KEY_TAG}/d" "$AUTH_KEYS_FILE" 2>/dev/null || true
+            log "Temporary SSH key removed from $AUTH_KEYS_FILE."
+        fi
+    fi
+    if [[ -n "$KEY_FILE" ]]; then
+        rm -f "$KEY_FILE" "${KEY_FILE}.pub" 2>/dev/null || true
+    fi
+    if [[ -n "$SSHD_DROPIN" ]] && [[ -f "$SSHD_DROPIN" ]]; then
+        rm -f "$SSHD_DROPIN" 2>/dev/null || true
+        systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
+    fi
+
+    # Also remove any legacy temp user if present
     if [[ -n "$TEMP_USER" ]]; then
         systemctl stop "cleanup-${TEMP_USER}.timer" 2>/dev/null || true
         systemctl reset-failed "cleanup-${TEMP_USER}.service" 2>/dev/null || true
@@ -170,44 +191,47 @@ else
     log "SSH server started."
 fi
 
-# Make sure password auth is enabled for our temp user
-SSHD_CONFIG="/etc/ssh/sshd_config"
-if grep -qE "^PasswordAuthentication\s+no" "$SSHD_CONFIG" 2>/dev/null; then
-    warn "Password auth is disabled. Enabling temporarily..."
-    sed -i 's/^PasswordAuthentication\s\+no/PasswordAuthentication yes/' "$SSHD_CONFIG"
-    systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null
-    log "Password authentication enabled."
+# Ensure pubkey auth works without creating any new Linux user
+if [[ -d /etc/ssh/sshd_config.d ]]; then
+    SSHD_DROPIN="/etc/ssh/sshd_config.d/99-temp-support.conf"
+    cat > "$SSHD_DROPIN" <<'EOF'
+PubkeyAuthentication yes
+PermitRootLogin prohibit-password
+EOF
+    systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
 fi
 
 # ══════════════════════════════════════════════════════════════
-#  STEP 2: TEMP USER
+#  STEP 2: EPHEMERAL SSH KEY (NO NEW USER CREATED)
 # ══════════════════════════════════════════════════════════════
-banner "STEP 2: Creating temporary support user"
+banner "STEP 2: Creating temporary SSH key (no user added)"
 
-# Generate random username and password
-RAND_SUFFIX=$(head -c 4 /dev/urandom | xxd -p)
-TEMP_USER="support_${RAND_SUFFIX}"
-TEMP_PASS=$(head -c 12 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 12)
+TARGET_USER="${SUDO_USER:-root}"
+if ! id "$TARGET_USER" &>/dev/null; then
+    TARGET_USER="root"
+fi
+TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
 
-# Create hidden system user (UID < 1000 so it stays out of UI user lists)
-useradd -r -d "/tmp/${TEMP_USER}" -m -s /bin/bash "$TEMP_USER"
-echo "${TEMP_USER}:${TEMP_PASS}" | chpasswd
+RAND_SUFFIX=$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')
+KEY_TAG="temp-remote-support-${RAND_SUFFIX}"
+KEY_FILE="/tmp/${KEY_TAG}"
+
+ssh-keygen -t ed25519 -N "" -C "$KEY_TAG" -f "$KEY_FILE" -q
+mkdir -p "${TARGET_HOME}/.ssh"
+chmod 700 "${TARGET_HOME}/.ssh"
+AUTH_KEYS_FILE="${TARGET_HOME}/.ssh/authorized_keys"
+cat "${KEY_FILE}.pub" >> "$AUTH_KEYS_FILE"
+chown "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/.ssh" "$AUTH_KEYS_FILE" 2>/dev/null || true
+chmod 600 "$AUTH_KEYS_FILE"
 
 # Schedule failsafe cleanup via systemd-run in case the script is killed (SIGKILL/reboot)
 if command -v systemd-run &>/dev/null; then
-    systemd-run --unit="cleanup-${TEMP_USER}" --on-active="${SESSION_TIMEOUT}s" \
-        /bin/bash -c "pkill -u '${TEMP_USER}' 2>/dev/null || true; rm -f '/etc/sudoers.d/${TEMP_USER}'; userdel -r '${TEMP_USER}' 2>/dev/null || userdel -f '${TEMP_USER}' 2>/dev/null || true; rm -rf '/tmp/${TEMP_USER}'" \
+    systemd-run --unit="cleanup-${KEY_TAG}" --on-active="${SESSION_TIMEOUT}s" \
+        /bin/bash -c "sed -i '/${KEY_TAG}/d' '${AUTH_KEYS_FILE}' 2>/dev/null || true; rm -f '${KEY_FILE}' '${KEY_FILE}.pub' '/etc/ssh/sshd_config.d/99-temp-support.conf' 2>/dev/null || true" \
         &>/dev/null || true
 fi
 
-log "User created: ${BOLD}${TEMP_USER}${NC}"
-
-# Optionally grant sudo
-if [[ "$GIVE_SUDO" == "yes" ]]; then
-    echo "$TEMP_USER ALL=(ALL) ALL" > "/etc/sudoers.d/$TEMP_USER"
-    chmod 440 "/etc/sudoers.d/$TEMP_USER"
-    log "Sudo access granted (requires password)."
-fi
+log "Temporary SSH key authorized for existing user: ${BOLD}${TARGET_USER}${NC}"
 
 # ══════════════════════════════════════════════════════════════
 #  STEP 3: TUNNEL
@@ -508,6 +532,8 @@ esac
 #  STEP 4: DISPLAY CONNECTION INFO & AUTO-RECONNECT
 # ══════════════════════════════════════════════════════════════
 show_connection_info() {
+    local key_b64
+    key_b64=$(base64 -w0 "$KEY_FILE" 2>/dev/null || base64 "$KEY_FILE" | tr -d '\n')
     echo ""
     echo ""
     echo -e "${CYAN}╔════════════════════════════════════════════════════════╗${NC}"
@@ -515,16 +541,17 @@ show_connection_info() {
     echo -e "${CYAN}║${NC}   ${BOLD}🔗 REMOTE SUPPORT SESSION READY${NC}                     ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}                                                        ${CYAN}║${NC}"
     echo -e "${CYAN}╠════════════════════════════════════════════════════════╣${NC}"
-    echo -e "${CYAN}║${NC}                                                        ${CYAN}║${NC}"
-    echo -e "${CYAN}║${NC}   From your ${BOLD}office PC${NC}, run:                           ${CYAN}║${NC}"
-    echo -e "${CYAN}║${NC}                                                        ${CYAN}║${NC}"
-    echo -e "${CYAN}║${NC}   ${GREEN}ssh ${TEMP_USER}@${TUNNEL_HOST} -p ${TUNNEL_PORT}${NC}"
-    echo -e "${CYAN}║${NC}                                                        ${CYAN}║${NC}"
-    echo -e "${CYAN}║${NC}   ${BOLD}Password:${NC}  ${YELLOW}${TEMP_PASS}${NC}"
-    echo -e "${CYAN}║${NC}                                                        ${CYAN}║${NC}"
+    echo -e "${CYAN}║${NC}   User: ${BOLD}${TARGET_USER}${NC} (no new user created)"
+    echo -e "${CYAN}║${NC}   Host: ${BOLD}${TUNNEL_HOST}${NC}   Port: ${BOLD}${TUNNEL_PORT}${NC}"
     echo -e "${CYAN}╚════════════════════════════════════════════════════════╝${NC}"
     echo ""
-    echo -e "${YELLOW}  ⏳ Session is active. Press Ctrl+C to end & clean up.${NC}"
+    echo -e "${BOLD}From Windows PowerShell (copy-paste one line):${NC}"
+    echo -e "${GREEN}[IO.File]::WriteAllBytes(\"\$env:TEMP\\rk_${RAND_SUFFIX}\", [Convert]::FromBase64String(\"${key_b64}\")); ssh -i \"\$env:TEMP\\rk_${RAND_SUFFIX}\" -o StrictHostKeyChecking=no ${TARGET_USER}@${TUNNEL_HOST} -p ${TUNNEL_PORT}${NC}"
+    echo ""
+    echo -e "${BOLD}From Linux / macOS:${NC}"
+    echo -e "${GREEN}echo '${key_b64}' | base64 -d > /tmp/rk_${RAND_SUFFIX} && chmod 600 /tmp/rk_${RAND_SUFFIX} && ssh -i /tmp/rk_${RAND_SUFFIX} -o StrictHostKeyChecking=no ${TARGET_USER}@${TUNNEL_HOST} -p ${TUNNEL_PORT}${NC}"
+    echo ""
+    echo -e "${YELLOW}  ⏳ Session is active (auto-expires in $((SESSION_TIMEOUT / 60))m). Press Ctrl+C to end & clean up.${NC}"
     echo ""
 }
 
