@@ -12,6 +12,7 @@ set -euo pipefail
 TUNNEL_METHOD="${1:-pinggy}"          # pinggy | ngrok | serveo | bore | tmate
 GIVE_SUDO="yes"                    # "yes" = temp user gets sudo
 BORE_SERVER="bore.pub"
+SESSION_TIMEOUT="${SESSION_TIMEOUT:-7200}"  # Auto-expire session after 2 hours (seconds)
 # ──────────────────────────────────────────────────────────────
 
 # Colors
@@ -24,6 +25,7 @@ TEMP_PASS=""
 TUNNEL_PID=""
 SSHD_WAS_RUNNING=""
 BORE_BIN=""
+CLEANED_UP=""
 
 # ── Helpers ───────────────────────────────────────────────────
 log()  { echo -e "${GREEN}[✓]${NC} $*"; }
@@ -43,8 +45,51 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-# ── Cleanup (runs on EXIT / Ctrl+C) ──────────────────────────
+# ── Cleanup (runs on EXIT / Ctrl+C / terminal close) ─────────
+remove_support_user() {
+    local user="$1"
+    if id "$user" &>/dev/null; then
+        rm -f "/etc/sudoers.d/$user" 2>/dev/null || true
+        pkill -u "$user" 2>/dev/null || true
+        sleep 1
+        userdel -r "$user" 2>/dev/null || userdel -f "$user" 2>/dev/null || true
+        rm -rf "/tmp/$user" "/home/$user" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+cleanup_orphaned_users() {
+    local force="${1:-no}"
+    local found=0
+    while IFS=: read -r uname _; do
+        if [[ "$uname" == support_* ]]; then
+            # Skip users with active processes unless --cleanup was explicitly passed
+            if [[ "$force" != "yes" ]] && pgrep -u "$uname" &>/dev/null; then
+                continue
+            fi
+            systemctl stop "cleanup-${uname}.timer" 2>/dev/null || true
+            systemctl reset-failed "cleanup-${uname}.service" 2>/dev/null || true
+            if remove_support_user "$uname"; then
+                log "Removed leftover temp user '$uname'."
+                found=$((found + 1))
+            fi
+        fi
+    done < /etc/passwd
+    return 0
+}
+
+if [[ "$TUNNEL_METHOD" == "--cleanup" ]]; then
+    banner "CLEANING UP LEFTOVER SUPPORT USERS"
+    cleanup_orphaned_users "yes"
+    log "Done."
+    exit 0
+fi
+
 cleanup() {
+    [[ -n "$CLEANED_UP" ]] && return
+    CLEANED_UP="yes"
+
     echo ""
     banner "CLEANING UP..."
 
@@ -53,14 +98,13 @@ cleanup() {
         kill "$TUNNEL_PID" 2>/dev/null && log "Tunnel stopped."
     fi
 
-    # Remove temp user
-    if [[ -n "$TEMP_USER" ]] && id "$TEMP_USER" &>/dev/null; then
-        # Remove from sudoers if added
-        rm -f "/etc/sudoers.d/$TEMP_USER" 2>/dev/null
-        # Kill any remaining processes
-        pkill -u "$TEMP_USER" 2>/dev/null || true
-        sleep 1
-        userdel -r "$TEMP_USER" 2>/dev/null && log "Temp user '$TEMP_USER' removed."
+    # Cancel failsafe timer and remove temp user
+    if [[ -n "$TEMP_USER" ]]; then
+        systemctl stop "cleanup-${TEMP_USER}.timer" 2>/dev/null || true
+        systemctl reset-failed "cleanup-${TEMP_USER}.service" 2>/dev/null || true
+        if remove_support_user "$TEMP_USER"; then
+            log "Temp user '$TEMP_USER' removed."
+        fi
     fi
 
     # Stop sshd if we started it
@@ -78,6 +122,12 @@ cleanup() {
     echo ""
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# Clean up any orphaned support_* users from previous unclosed sessions
+cleanup_orphaned_users "no"
 
 # ── Detect package manager ────────────────────────────────────
 install_pkg() {
@@ -139,9 +189,16 @@ RAND_SUFFIX=$(head -c 4 /dev/urandom | xxd -p)
 TEMP_USER="support_${RAND_SUFFIX}"
 TEMP_PASS=$(head -c 12 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 12)
 
-# Create user
-useradd -m -s /bin/bash "$TEMP_USER"
+# Create hidden system user (UID < 1000 so it stays out of UI user lists)
+useradd -r -d "/tmp/${TEMP_USER}" -m -s /bin/bash "$TEMP_USER"
 echo "${TEMP_USER}:${TEMP_PASS}" | chpasswd
+
+# Schedule failsafe cleanup via systemd-run in case the script is killed (SIGKILL/reboot)
+if command -v systemd-run &>/dev/null; then
+    systemd-run --unit="cleanup-${TEMP_USER}" --on-active="${SESSION_TIMEOUT}s" \
+        /bin/bash -c "pkill -u '${TEMP_USER}' 2>/dev/null || true; rm -f '/etc/sudoers.d/${TEMP_USER}'; userdel -r '${TEMP_USER}' 2>/dev/null || userdel -f '${TEMP_USER}' 2>/dev/null || true; rm -rf '/tmp/${TEMP_USER}'" \
+        &>/dev/null || true
+fi
 
 log "User created: ${BOLD}${TEMP_USER}${NC}"
 
@@ -241,6 +298,7 @@ serveo)
         warn "Trying bore as fallback..."
         TUNNEL_METHOD="bore"
         rm -f "$SERVEO_LOG"
+        cleanup
         exec bash "$0" bore
     fi
 
@@ -506,10 +564,24 @@ MAX_RETRIES=10
 RETRY_COUNT=0
 
 while true; do
-    # Wait for tunnel to die
+    # Wait for tunnel to die or session timeout to expire
     while kill -0 "$TUNNEL_PID" 2>/dev/null; do
+        if (( SECONDS >= SESSION_TIMEOUT )); then
+            warn "Session timeout reached (${SESSION_TIMEOUT}s). Ending session..."
+            break 2
+        fi
         sleep 5
     done
+
+    if (( SECONDS >= SESSION_TIMEOUT )); then
+        warn "Session timeout reached (${SESSION_TIMEOUT}s). Ending session..."
+        break
+    fi
+
+    if [[ "$TUNNEL_METHOD" != "bore" ]]; then
+        err "Tunnel disconnected."
+        break
+    fi
 
     RETRY_COUNT=$((RETRY_COUNT + 1))
     if [[ $RETRY_COUNT -gt $MAX_RETRIES ]]; then
