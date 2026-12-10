@@ -532,8 +532,10 @@ esac
 #  STEP 4: DISPLAY CONNECTION INFO & AUTO-RECONNECT
 # ══════════════════════════════════════════════════════════════
 show_connection_info() {
-    local key_b64
+    local key_b64 ps_cmd sh_cmd
     key_b64=$(base64 -w0 "$KEY_FILE" 2>/dev/null || base64 "$KEY_FILE" | tr -d '\n')
+    ps_cmd="[IO.File]::WriteAllBytes(\"\$env:TEMP\\key_${RAND_SUFFIX}\", [Convert]::FromBase64String(\"${key_b64}\")); ssh -i \"\$env:TEMP\\key_${RAND_SUFFIX}\" -o StrictHostKeyChecking=no ${TARGET_USER}@${TUNNEL_HOST} -p ${TUNNEL_PORT}"
+    sh_cmd="echo '${key_b64}' | base64 -d > /tmp/key_${RAND_SUFFIX} && chmod 600 /tmp/key_${RAND_SUFFIX} && ssh -i /tmp/key_${RAND_SUFFIX} -o StrictHostKeyChecking=no ${TARGET_USER}@${TUNNEL_HOST} -p ${TUNNEL_PORT}"
     echo ""
     echo ""
     echo -e "${CYAN}╔════════════════════════════════════════════════════════╗${NC}"
@@ -546,10 +548,10 @@ show_connection_info() {
     echo -e "${CYAN}╚════════════════════════════════════════════════════════╝${NC}"
     echo ""
     echo -e "${BOLD}From Windows PowerShell (copy-paste one line):${NC}"
-    echo -e "${GREEN}[IO.File]::WriteAllBytes(\"\$env:TEMP\\rk_${RAND_SUFFIX}\", [Convert]::FromBase64String(\"${key_b64}\")); ssh -i \"\$env:TEMP\\rk_${RAND_SUFFIX}\" -o StrictHostKeyChecking=no ${TARGET_USER}@${TUNNEL_HOST} -p ${TUNNEL_PORT}${NC}"
+    printf '%b%s%b\n' "${GREEN}" "${ps_cmd}" "${NC}"
     echo ""
     echo -e "${BOLD}From Linux / macOS:${NC}"
-    echo -e "${GREEN}echo '${key_b64}' | base64 -d > /tmp/rk_${RAND_SUFFIX} && chmod 600 /tmp/rk_${RAND_SUFFIX} && ssh -i /tmp/rk_${RAND_SUFFIX} -o StrictHostKeyChecking=no ${TARGET_USER}@${TUNNEL_HOST} -p ${TUNNEL_PORT}${NC}"
+    printf '%b%s%b\n' "${GREEN}" "${sh_cmd}" "${NC}"
     echo ""
     echo -e "${YELLOW}  ⏳ Session is active (auto-expires in $((SESSION_TIMEOUT / 60))m). Press Ctrl+C to end & clean up.${NC}"
     echo ""
