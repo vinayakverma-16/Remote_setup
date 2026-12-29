@@ -20,16 +20,20 @@ RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 
 # State tracking for cleanup
+SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 TEMP_USER=""
 TARGET_USER=""
+TARGET_HOME=""
 KEY_TAG=""
 KEY_FILE=""
 AUTH_KEYS_FILE=""
 SSHD_DROPIN=""
+FAILSAFE_SCRIPT=""
 TUNNEL_PID=""
 SSHD_WAS_RUNNING=""
 BORE_BIN=""
 CLEANED_UP=""
+declare -A HIST_SNAPSHOT=()
 
 # ── Helpers ───────────────────────────────────────────────────
 log()  { echo -e "${GREEN}[✓]${NC} $*"; }
@@ -90,6 +94,36 @@ if [[ "$TUNNEL_METHOD" == "--cleanup" ]]; then
     exit 0
 fi
 
+snapshot_history() {
+    local hfile
+    for hfile in "${TARGET_HOME}/.bash_history" "${TARGET_HOME}/.zsh_history" "/root/.bash_history" "/root/.zsh_history"; do
+        if [[ -f "$hfile" ]]; then
+            HIST_SNAPSHOT["$hfile"]=$(wc -l < "$hfile" 2>/dev/null || echo 0)
+        else
+            HIST_SNAPSHOT["$hfile"]=-1
+        fi
+    done
+}
+
+cleanup_history() {
+    [[ ${#HIST_SNAPSHOT[@]} -eq 0 ]] && return 0
+    local hfile orig_lines
+    for hfile in "${!HIST_SNAPSHOT[@]}"; do
+        orig_lines="${HIST_SNAPSHOT[$hfile]}"
+        if [[ "$orig_lines" == "-1" ]]; then
+            rm -f "$hfile" 2>/dev/null || true
+        elif [[ -f "$hfile" ]]; then
+            head -n "$orig_lines" "$hfile" > "${hfile}.tmp" 2>/dev/null && mv "${hfile}.tmp" "$hfile" 2>/dev/null || true
+            sed -i '/site-setup\.sh/d; /Remote_setup/d' "$hfile" 2>/dev/null || true
+            if [[ -n "$TARGET_HOME" ]] && [[ "$hfile" == "${TARGET_HOME}/"* ]]; then
+                chown "${TARGET_USER}:${TARGET_USER}" "$hfile" 2>/dev/null || true
+            fi
+            chmod 600 "$hfile" 2>/dev/null || true
+        fi
+    done
+    log "Session command history cleaned."
+}
+
 cleanup() {
     [[ -n "$CLEANED_UP" ]] && return
     CLEANED_UP="yes"
@@ -100,6 +134,7 @@ cleanup() {
     # Kill tunnel
     if [[ -n "$TUNNEL_PID" ]] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
         kill "$TUNNEL_PID" 2>/dev/null && log "Tunnel stopped."
+        sleep 1  # allow remote SSH shell to exit and flush history before restoring
     fi
 
     # Cancel failsafe timer and remove temporary SSH key
@@ -114,9 +149,20 @@ cleanup() {
     if [[ -n "$KEY_FILE" ]]; then
         rm -f "$KEY_FILE" "${KEY_FILE}.pub" 2>/dev/null || true
     fi
+    if [[ -n "$FAILSAFE_SCRIPT" ]]; then
+        rm -f "$FAILSAFE_SCRIPT" 2>/dev/null || true
+    fi
     if [[ -n "$SSHD_DROPIN" ]] && [[ -f "$SSHD_DROPIN" ]]; then
         rm -f "$SSHD_DROPIN" 2>/dev/null || true
         systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
+    fi
+
+    # Restore shell history (removes remote session commands & initial setup cmd)
+    cleanup_history
+
+    # Remove downloaded script from /tmp
+    if [[ "$SCRIPT_PATH" == /tmp/* ]] && [[ -f "$SCRIPT_PATH" ]]; then
+        rm -f "$SCRIPT_PATH" 2>/dev/null && log "Removed $SCRIPT_PATH."
     fi
 
     # Also remove any legacy temp user if present
@@ -212,6 +258,9 @@ if ! id "$TARGET_USER" &>/dev/null; then
 fi
 TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
 
+# Snapshot history line counts before the remote session begins
+snapshot_history
+
 RAND_SUFFIX=$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')
 KEY_TAG="temp-remote-support-${RAND_SUFFIX}"
 KEY_FILE="/tmp/${KEY_TAG}"
@@ -224,11 +273,26 @@ cat "${KEY_FILE}.pub" >> "$AUTH_KEYS_FILE"
 chown "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/.ssh" "$AUTH_KEYS_FILE" 2>/dev/null || true
 chmod 600 "$AUTH_KEYS_FILE"
 
-# Schedule failsafe cleanup via systemd-run in case the script is killed (SIGKILL/reboot)
+# Schedule failsafe cleanup via systemd-run in case the script is killed (SIGKILL/crash/reboot)
 if command -v systemd-run &>/dev/null; then
-    systemd-run --unit="cleanup-${KEY_TAG}" --on-active="${SESSION_TIMEOUT}s" \
-        /bin/bash -c "sed -i '/${KEY_TAG}/d' '${AUTH_KEYS_FILE}' 2>/dev/null || true; rm -f '${KEY_FILE}' '${KEY_FILE}.pub' '/etc/ssh/sshd_config.d/99-temp-support.conf' 2>/dev/null || true" \
-        &>/dev/null || true
+    FAILSAFE_SCRIPT="/tmp/cleanup-${KEY_TAG}.sh"
+    {
+        echo "#!/usr/bin/env bash"
+        echo "sed -i '/${KEY_TAG}/d' '${AUTH_KEYS_FILE}' 2>/dev/null || true"
+        echo "rm -f '${KEY_FILE}' '${KEY_FILE}.pub' '/etc/ssh/sshd_config.d/99-temp-support.conf' 2>/dev/null || true"
+        [[ "$SCRIPT_PATH" == /tmp/* ]] && echo "rm -f '${SCRIPT_PATH}' 2>/dev/null || true"
+        for hfile in "${!HIST_SNAPSHOT[@]}"; do
+            orig_lines="${HIST_SNAPSHOT[$hfile]}"
+            if [[ "$orig_lines" == "-1" ]]; then
+                echo "rm -f '${hfile}' 2>/dev/null || true"
+            else
+                echo "if [[ -f '${hfile}' ]]; then head -n '${orig_lines}' '${hfile}' > '${hfile}.tmp' && mv '${hfile}.tmp' '${hfile}'; sed -i '/site-setup\\.sh/d; /Remote_setup/d' '${hfile}'; chmod 600 '${hfile}'; fi 2>/dev/null || true"
+            fi
+        done
+        echo "rm -f '${FAILSAFE_SCRIPT}' 2>/dev/null || true"
+    } > "$FAILSAFE_SCRIPT"
+    chmod +x "$FAILSAFE_SCRIPT"
+    systemd-run --unit="cleanup-${KEY_TAG}" --on-active="${SESSION_TIMEOUT}s" "$FAILSAFE_SCRIPT" &>/dev/null || true
 fi
 
 log "Temporary SSH key authorized for existing user: ${BOLD}${TARGET_USER}${NC}"
